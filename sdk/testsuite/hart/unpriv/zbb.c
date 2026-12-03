@@ -7,23 +7,10 @@
  */
 
 /*
- * Zbb (basic bit-manipulation) -- 24 instructions, mostly peepholes for sequences the
- * spec names outright: sext/zext "replace the generalized idioms slli + srai and slli
- * + srli", the rotates "replace a common four-instruction sequence (neg; sll/srl;
- * srl/sll; or)", and orc.b is for "string-processing functions, such as strlen and
- * strcpy". Each instruction gets an EXT_INSN unit (the op vs its base-ISA reference).
- *
- * Five benchmark kernels, each a real algorithm rather than a synthetic chain, reaching
- * 20 of the 24 instructions between them:
- *
- *   popcnt   Hamming distance and similarity   cpop cpopw xnor
- *   sha      SHA-512 and SHA-256 Sigma0        rori roriw
- *   rc5      data-dependent rotation, RC5      rol rolw ror rorw
- *   bscan    first zero byte in a word         orc.b ctz rev8
- *   pack     packed sample decode and clamp    sext.b sext.h zext.h min minu max maxu andn
- *
- *
- * zbb() drives all of it off `flags`: probe presence, fuzz differentially, or benchmark.
+ * Zbb (basic bit-manipulation). Each instruction gets an EXT_INSN unit that checks it
+ * against a base-ISA reference, and the kernels below time real uses of the
+ * instructions against base-ISA twins. zbb() probes, fuzzes or benchmarks, depending on
+ * `flags`.
  */
 
 #include "ext_probe.h"
@@ -39,13 +26,8 @@
 
 #define ZBB	".option arch, +zbb\n"
 
-/*
- * Base-ISA references, following the Operation blocks in 30.9.
- *
- * clz/ctz return XLEN when the input is zero, and the w forms return 32 -- defined
- * behaviour that rand64() will never reach, so the fuzz path checks zero explicitly.
- * The w forms work on bit 31 downwards, not bit 63.
- */
+/* Base-ISA references. clz/ctz return 64 for a zero input and the w forms return 32;
+ * the w forms look only at the low 32 bits. */
 static uint64_t
 clz_ref(uint64_t a)
 {
@@ -125,9 +107,9 @@ cpopw_ref(uint64_t a)
 	return n;
 }
 
-/* rol/ror take the amount from rs2[5:0], the w forms from rs2[4:0]. The w forms rotate
- * inside 32 bits then sign-extend bit 31. A C shift by the full width is undefined,
- * hence the n == 0 cases -- which random rs2 hits about one round in 64. */
+/* rol/ror take the amount from rs2[5:0]. The w forms take it from rs2[4:0], rotate the
+ * low 32 bits and sign-extend the result. A C shift by the full width is undefined,
+ * hence the n == 0 cases. */
 static uint64_t
 rol_ref(uint64_t a, uint64_t n)
 {
@@ -185,9 +167,8 @@ rev8_ref(uint64_t a)
 	return o;
 }
 
-/* The two immediate forms carry their shift amount twice on the same line, so the asm
- * and the reference cannot drift apart unnoticed. The amounts are ones SHA actually
- * uses: 28 from SHA-512's Sigma0, 13 from SHA-256's. */
+/* The immediate forms write their amount twice on the same line, so the asm and the
+ * reference stay in step. 28 and 13 are SHA-512 and SHA-256 Sigma0 amounts. */
 EXT_INSN(zbb_andn,   ZBB, "andn   %[r], %[a], %[b]\n", a & ~b)
 EXT_INSN(zbb_orn,    ZBB, "orn    %[r], %[a], %[b]\n", a | ~b)
 EXT_INSN(zbb_xnor,   ZBB, "xnor   %[r], %[a], %[b]\n", ~(a ^ b))
@@ -241,14 +222,14 @@ static const struct ext_unit zbb_units[] = {
 };
 
 /*
- * Benchmark kernels. Each takes the accumulator as its input word and feeds its result
- * back, so the chain is dependent and nothing folds; norvc keeps every op 4 bytes for a
- * fair comparison. Constants are loaded before each loop, where the N-vs-2N differential
- * cancels the cost. Instruction counts per iteration are noted per pair.
+ * Benchmark kernels. Each feeds its result back into acc, so every iteration depends on
+ * the one before; norvc keeps every instruction 4 bytes. Constants are set up before
+ * the loop, where the N-vs-2N differential cancels their cost. Counts are per
+ * iteration.
  */
 
-/* Hamming distance and similarity: cpop of the xor counts the differing bits, and cpopw
- * counts the matching ones in the low word. 8 instructions. */
+/* Hamming distance: cpop of acc ^ k counts the bits that differ, and cpopw of the xnor
+ * counts the bits that match in the low word. 8 instructions. */
 static uint64_t
 kern_popcnt_ext(uint64_t acc, uint64_t k, uint64_t n)
 {
@@ -269,18 +250,13 @@ kern_popcnt_ext(uint64_t acc, uint64_t k, uint64_t n)
 	return acc;
 }
 
-/* The twin is the usual SWAR popcount, twice: 24 of its 33 instructions are the two bit
- * counts the ext kernel gets from cpop and cpopw. 33 instructions. */
+/* The twin runs a SWAR popcount twice. 33 instructions. */
 static uint64_t
 kern_popcnt_base(uint64_t acc, uint64_t k, uint64_t n)
 {
-	/* SWAR treats the register as a vector of counters and folds it in a tree: 64
-	 * one-bit counters to 32 two-bit, to 16 four-bit, to 8 byte-wide, then one
-	 * multiply sums those eight bytes into 63:56. Each mask selects every other
-	 * field at one width -- needed because the shift that lines a field up with its
-	 * neighbour also drags in bits from the field beyond it, which would otherwise
-	 * leak across lanes and corrupt the counts. There is no vector unit, so the
-	 * lanes are faked with masks. */
+	/* SWAR popcount: count the bits in 2-bit fields, then 4-bit, then bytes, and sum
+	 * the bytes with one multiply. Each mask keeps every other field, so a shifted
+	 * neighbour can't spill into the next count. */
 	uint64_t c55 = 0x5555555555555555ULL;	/* low bit of each pair       */
 	uint64_t c33 = 0x3333333333333333ULL;	/* low half of each nibble    */
 	uint64_t c0f = 0x0F0F0F0F0F0F0F0FULL;	/* low half of each byte      */
@@ -301,7 +277,7 @@ kern_popcnt_base(uint64_t acc, uint64_t k, uint64_t n)
 		     "and   t1, t1, %[c0f]\n"		/* counts in bytes             */
 		     "mul   t1, t1, %[c01]\n"		/* byte sum lands in bits 63:56 */
 		     "srli  t1, t1, 56\n"
-		     "xor   t0, %[acc], %[k]\n"		/* xnor is not + xor here      */
+		     "xor   t0, %[acc], %[k]\n"
 		     "not   t0, t0\n"
 		     "slli  t2, t0, 32\n"
 		     "srli  t2, t2, 32\n"		/* zero-extend the low word    */
@@ -329,9 +305,8 @@ kern_popcnt_base(uint64_t acc, uint64_t k, uint64_t n)
 	return acc;
 }
 
-/* SHA-512 Sigma0 = ror(x,28) ^ ror(x,34) ^ ror(x,39) and SHA-256 Sigma0 =
- * ror(x,2) ^ ror(x,13) ^ ror(x,22) on the low word -- six rotation amounts a real hash
- * uses, and the only way to reach the immediate forms. 13 instructions. */
+/* SHA-512 Sigma0 = ror(x,28) ^ ror(x,34) ^ ror(x,39), and SHA-256 Sigma0 =
+ * ror(x,2) ^ ror(x,13) ^ ror(x,22) on the low word. 13 instructions. */
 static uint64_t
 kern_sha_ext(uint64_t acc, uint64_t k, uint64_t n)
 {
@@ -359,11 +334,8 @@ kern_sha_ext(uint64_t acc, uint64_t k, uint64_t n)
 	return acc;
 }
 
-/* The twin spells each rotate out as srli + slli + or, the sequence the spec says rori
- * replaces. The word-width ones use srliw/slliw and need no zero-extension before or
- * sign-extension after: with shamt >= 1 srliw shifts a zero into bit 31, clearing 63:32,
- * while slliw sign-extends bit 31 of its own result -- which is exactly bit 31 of the
- * rotate, since the srliw half is zero there. 25 instructions. */
+/* Each rotate is srli + slli + or. The word-width ones use srliw/slliw, which handle
+ * the 32-bit width and the sign extension themselves. 25 instructions. */
 static uint64_t
 kern_sha_base(uint64_t acc, uint64_t k, uint64_t n)
 {
@@ -403,18 +375,10 @@ kern_sha_base(uint64_t acc, uint64_t k, uint64_t n)
 	return acc;
 }
 
-/* RC5 has two half-rounds per round, A = rol(A ^ B, B) + S and B = rol(B ^ A, A) + S.
- * This is the second, with acc as A and k standing in for both B and the round key: the
- * amount is the other half of the block, i.e. data, which is what the register forms are
- * for and what a fixed-amount hash cannot reach. It has to be the second, because the
- * first rotates by B -- here k, so the twin's setup would hoist out of the loop.
- *
- * Only the first rotate is RC5. The three after it repeat its shape, rotating by a value
- * produced in the same iteration, in the other direction and at word width, so all four
- * register forms are covered and all four stay on the dependency chain; every one of the
- * 64 amounts and all 32 w-form amounts occurs over 1024 iterations. ror cannot be RC5's
- * real inverse round here: ror(rol(B ^ A, A), A) ^ A is B, which is k, so a true
- * encrypt-then-decrypt pair would collapse to a constant. 11 instructions. */
+/* RC5 half-round B = rol(B ^ A, A) + S, with acc as A and k as both B and the round
+ * key, so the rotate amount is data. The three rotates after it repeat that shape in the
+ * other direction and at word width, each by a value computed in the same iteration.
+ * 11 instructions. */
 static uint64_t
 kern_rc5_ext(uint64_t acc, uint64_t k, uint64_t n)
 {
@@ -438,12 +402,10 @@ kern_rc5_ext(uint64_t acc, uint64_t k, uint64_t n)
 	return acc;
 }
 
-/* The twin is the spec's own four-instruction sequence, neg; sll; srl; or, four times
- * over -- correct at a zero amount without a branch, since -0 is 0 and the shifts take
- * rs2[5:0], so both shift by zero and the or returns the input. The w forms use
- * sllw/srlw, which take rs2[4:0] and sign-extend their own 32-bit result, so they need
- * no zero-extension before and none after: four instructions, not ten. The last two
- * rotates share an amount, so -t3 is computed once. 22 instructions. */
+/* Each rotate is neg + sll + srl + or, which also works for a zero amount: -0 is 0, so
+ * both shifts are by zero. The w forms use sllw/srlw, which sign-extend their 32-bit
+ * result. The last two rotates share an amount, so -t3 is computed once.
+ * 22 instructions. */
 static uint64_t
 kern_rc5_base(uint64_t acc, uint64_t k, uint64_t n)
 {
@@ -478,9 +440,8 @@ kern_rc5_base(uint64_t acc, uint64_t k, uint64_t n)
 	return acc;
 }
 
-/* Byte scan, the inner step of strlen: orc.b marks every non-zero byte, so the
- * complement has all ones in the zero-byte lanes and ctz >> 3 is the index of the first
- * zero byte. rev8 gives the big-endian view of the same word, which is what it is for.
+/* Byte scan, the inner step of strlen: orc.b sets every non-zero byte to all ones, so
+ * after a not, ctz >> 3 is the index of the first zero byte. rev8 byte-swaps the word.
  * 7 instructions. */
 static uint64_t
 kern_bscan_ext(uint64_t acc, uint64_t k, uint64_t n)
@@ -503,18 +464,14 @@ kern_bscan_ext(uint64_t acc, uint64_t k, uint64_t n)
 	return acc;
 }
 
-/* The twin needs all three in software: the SWAR zero-byte test, a popcount to turn the
- * isolated low bit into an index, and the usual three-stage swap. 39 instructions, the
- * widest gap of the five -- this is the case orc.b was added for. */
+/* The twin does all three in software: a SWAR zero-byte test, a popcount for ctz, and a
+ * three-stage byte swap. 39 instructions. */
 static uint64_t
 kern_bscan_base(uint64_t acc, uint64_t k, uint64_t n)
 {
-	/* Three SWAR idioms here, all faking per-byte lanes with masks because there is
-	 * no vector unit. orc.b: adding 0x7F to a byte's low seven bits carries into
-	 * bit 7 if any of them is set, so c80 then holds one flag per non-zero byte.
-	 * ctz: the popcount masks are the same tree as in kern_popcnt_base, counting the
-	 * bits below the isolated low bit. rev8: each mask selects every other field of
-	 * one width, so a shift lines up the pair to be swapped. */
+	/* orc.b: adding 0x7F to a byte's low seven bits carries into bit 7 if any of them
+	 * is set. ctz: the popcount of kern_popcnt_base, on the bits below the lowest set
+	 * bit. rev8: swap bytes, then halfwords, then words. */
 	uint64_t c7f = 0x7F7F7F7F7F7F7F7FULL;	/* low 7 bits of each byte    */
 	uint64_t c80 = 0x8080808080808080ULL;	/* bit 7 of each byte         */
 	uint64_t c55 = 0x5555555555555555ULL;	/* low bit of each pair       */
@@ -576,88 +533,553 @@ kern_bscan_base(uint64_t acc, uint64_t k, uint64_t n)
 	return acc;
 }
 
-/* Packed sample decode: pull three lanes out of the word with the sext/zext forms, mix
- * the two signed channels and saturate the sum into a 12-bit output rangethen clamp the
- * unsigned lane into its valid window with the unsigned pair, and clear the bits it
- * selects with andn.
- */
+/* Normalise, as in soft-float: shift acc right by its top six bits, then shift the
+ * result left by its clz so the top set bit lands on bit 63. clzw and ctzw count on the
+ * low words, and orn folds in the inverted input. The multiply by k (odd) scrambles acc
+ * for the next iteration. 14 instructions. */
 static uint64_t
-kern_pack_ext(uint64_t acc, uint64_t k, uint64_t n)
+kern_norm_ext(uint64_t acc, uint64_t k, uint64_t n)
 {
-	uint64_t smin = (uint64_t)(int64_t)-2048;	/* output floor; k is the ceiling */
-	uint64_t ulo = 0x4000ULL;			/* reading window, low            */
-	uint64_t uhi = 0xC000ULL;			/* reading window, high           */
- 
 	asm volatile(".option push\n.option norvc\n" ZBB
 		     "1:\n"
-		     "sext.b t0, %[acc]\n"		/* decode: the s8 lane         */
-		     "srli   t1, %[acc], 16\n"
-		     "sext.h t1, t1\n"			/* decode: the s16 lane        */
-		     "add    t0, t0, t1\n"		/* mix the two channels...     */
-		     "max    t0, t0, %[smin]\n"		/* ...and saturate both ends,  */
-		     "min    t0, t0, %[k]\n"		/* i.e. a saturating add       */
-		     "srli   t2, %[acc], 32\n"
-		     "zext.h t2, t2\n"			/* decode: the u16 lane        */
-		     "maxu   t2, t2, %[ulo]\n"		/* clamp it into its window    */
-		     "minu   t2, t2, %[uhi]\n"
-		     "andn   t0, t0, t2\n"		/* clear the bits it selects   */
-		     "add    %[acc], %[acc], t0\n"
-		     "add    %[acc], %[acc], t2\n"
-		     "addi   %[n], %[n], -1\n"
-		     "bnez   %[n], 1b\n"
-		     ".option pop\n"
-		     : [acc] "+r"(acc), [n] "+r"(n)
-		     : [k] "r"(k), [smin] "r"(smin), [ulo] "r"(ulo), [uhi] "r"(uhi)
-		     : "t0", "t1", "t2", "memory");
-	return acc;
-}
- 
-/* The twin is the slli + srai and slli + srli pairs the spec names, a compare and a
- * conditional move per clamp, and not + and for andn. 19 instructions plus one move per
- * clamp that fires: 19..23, 20.4 on average. */
-static uint64_t
-kern_pack_base(uint64_t acc, uint64_t k, uint64_t n)
-{
-	uint64_t smin = (uint64_t)(int64_t)-2048;
-	uint64_t ulo = 0x4000ULL;
-	uint64_t uhi = 0xC000ULL;
- 
-	asm volatile(".option push\n.option norvc\n"
-		     "1:\n"
-		     "slli  t0, %[acc], 56\n"		/* sext.b = slli + srai        */
-		     "srai  t0, t0, 56\n"
-		     "srli  t1, %[acc], 16\n"
-		     "slli  t1, t1, 48\n"		/* sext.h = slli + srai        */
-		     "srai  t1, t1, 48\n"
-		     "add   t0, t0, t1\n"
-		     "bge   t0, %[smin], 2f\n"		/* max: keep t0 if it is >=    */
-		     "mv    t0, %[smin]\n"
-		     "2:\n"
-		     "blt   t0, %[k], 3f\n"		/* min: keep t0 if it is <     */
-		     "mv    t0, %[k]\n"
-		     "3:\n"
-		     "srli  t2, %[acc], 32\n"
-		     "slli  t2, t2, 48\n"		/* zext.h = slli + srli        */
-		     "srli  t2, t2, 48\n"
-		     "bgeu  t2, %[ulo], 4f\n"		/* maxu                        */
-		     "mv    t2, %[ulo]\n"
-		     "4:\n"
-		     "bltu  t2, %[uhi], 5f\n"		/* minu                        */
-		     "mv    t2, %[uhi]\n"
-		     "5:\n"
-		     "not   t3, t2\n"			/* andn = not + and            */
-		     "and   t0, t0, t3\n"
-		     "add   %[acc], %[acc], t0\n"
+		     "srli  t0, %[acc], 58\n"		/* shift amount: top six bits  */
+		     "srl   t0, %[acc], t0\n"		/* x: acc scaled down          */
+		     "clz   t1, t0\n"			/* leading zeros of x          */
+		     "sll   t2, t0, t1\n"		/* normalise: top bit to 63    */
+		     "clzw  t3, t0\n"			/* leading zeros, low word     */
+		     "ctzw  t4, t2\n"			/* trailing zeros, low word    */
+		     "orn   t2, t2, t0\n"		/* normalised | ~x             */
+		     "add   t2, t2, t1\n"		/* fold the three counts in    */
+		     "add   t2, t2, t3\n"
+		     "add   t2, t2, t4\n"
 		     "add   %[acc], %[acc], t2\n"
+		     "mul   %[acc], %[acc], %[k]\n"	/* scramble for the next round */
 		     "addi  %[n], %[n], -1\n"
 		     "bnez  %[n], 1b\n"
 		     ".option pop\n"
 		     : [acc] "+r"(acc), [n] "+r"(n)
-		     : [k] "r"(k), [smin] "r"(smin), [ulo] "r"(ulo), [uhi] "r"(uhi)
+		     : [k] "r"(k)
+		     : "t0", "t1", "t2", "t3", "t4", "memory");
+	return acc;
+}
+
+/* clz: smear the top set bit down over every bit below it, popcount, and subtract from
+ * the width. ctzw: popcount the bits below the lowest set bit. 81 instructions. */
+static uint64_t
+kern_norm_base(uint64_t acc, uint64_t k, uint64_t n)
+{
+	uint64_t c55 = 0x5555555555555555ULL;	/* low bit of each pair       */
+	uint64_t c33 = 0x3333333333333333ULL;	/* low half of each nibble    */
+	uint64_t c0f = 0x0F0F0F0F0F0F0F0FULL;	/* low half of each byte      */
+	uint64_t c01 = 0x0101010101010101ULL;	/* one per byte, for the sum  */
+
+	asm volatile(".option push\n.option norvc\n"
+		     "1:\n"
+		     "srli  t0, %[acc], 58\n"
+		     "srl   t0, %[acc], t0\n"
+		     "srli  t6, t0, 1\n"		/* clz: smear the top set bit  */
+		     "or    t5, t0, t6\n"		/* down, by 1, 2, 4, ... 32    */
+		     "srli  t6, t5, 2\n"
+		     "or    t5, t5, t6\n"
+		     "srli  t6, t5, 4\n"
+		     "or    t5, t5, t6\n"
+		     "srli  t6, t5, 8\n"
+		     "or    t5, t5, t6\n"
+		     "srli  t6, t5, 16\n"
+		     "or    t5, t5, t6\n"
+		     "srli  t6, t5, 32\n"
+		     "or    t5, t5, t6\n"
+		     "srli  t6, t5, 1\n"		/* popcount of the smear       */
+		     "and   t6, t6, %[c55]\n"
+		     "sub   t5, t5, t6\n"
+		     "srli  t6, t5, 2\n"
+		     "and   t6, t6, %[c33]\n"
+		     "and   t5, t5, %[c33]\n"
+		     "add   t5, t5, t6\n"
+		     "srli  t6, t5, 4\n"
+		     "add   t5, t5, t6\n"
+		     "and   t5, t5, %[c0f]\n"
+		     "mul   t5, t5, %[c01]\n"
+		     "srli  t5, t5, 56\n"
+		     "neg   t1, t5\n"			/* clz = 64 - popcount         */
+		     "addi  t1, t1, 64\n"
+		     "sll   t2, t0, t1\n"		/* normalise                   */
+		     "slli  t5, t0, 32\n"		/* clzw: zero-extend the low   */
+		     "srli  t5, t5, 32\n"		/* word, then the same again   */
+		     "srli  t6, t5, 1\n"
+		     "or    t5, t5, t6\n"
+		     "srli  t6, t5, 2\n"
+		     "or    t5, t5, t6\n"
+		     "srli  t6, t5, 4\n"
+		     "or    t5, t5, t6\n"
+		     "srli  t6, t5, 8\n"
+		     "or    t5, t5, t6\n"
+		     "srli  t6, t5, 16\n"
+		     "or    t5, t5, t6\n"
+		     "srli  t6, t5, 1\n"
+		     "and   t6, t6, %[c55]\n"
+		     "sub   t5, t5, t6\n"
+		     "srli  t6, t5, 2\n"
+		     "and   t6, t6, %[c33]\n"
+		     "and   t5, t5, %[c33]\n"
+		     "add   t5, t5, t6\n"
+		     "srli  t6, t5, 4\n"
+		     "add   t5, t5, t6\n"
+		     "and   t5, t5, %[c0f]\n"
+		     "mul   t5, t5, %[c01]\n"
+		     "srli  t5, t5, 56\n"
+		     "neg   t3, t5\n"			/* clzw = 32 - popcount        */
+		     "addi  t3, t3, 32\n"
+		     "neg   t4, t2\n"			/* ctzw: isolate the lowest    */
+		     "and   t4, t4, t2\n"		/* set bit, x & -x             */
+		     "addi  t4, t4, -1\n"		/* fill the bits below it      */
+		     "slli  t4, t4, 32\n"		/* keep the low word only      */
+		     "srli  t4, t4, 32\n"
+		     "srli  t6, t4, 1\n"		/* ...and count them           */
+		     "and   t6, t6, %[c55]\n"
+		     "sub   t4, t4, t6\n"
+		     "srli  t6, t4, 2\n"
+		     "and   t6, t6, %[c33]\n"
+		     "and   t4, t4, %[c33]\n"
+		     "add   t4, t4, t6\n"
+		     "srli  t6, t4, 4\n"
+		     "add   t4, t4, t6\n"
+		     "and   t4, t4, %[c0f]\n"
+		     "mul   t4, t4, %[c01]\n"
+		     "srli  t4, t4, 56\n"
+		     "not   t5, t0\n"			/* orn = not + or              */
+		     "or    t2, t2, t5\n"
+		     "add   t2, t2, t1\n"
+		     "add   t2, t2, t3\n"
+		     "add   t2, t2, t4\n"
+		     "add   %[acc], %[acc], t2\n"
+		     "mul   %[acc], %[acc], %[k]\n"
+		     "addi  %[n], %[n], -1\n"
+		     "bnez  %[n], 1b\n"
+		     ".option pop\n"
+		     : [acc] "+r"(acc), [n] "+r"(n)
+		     : [k] "r"(k), [c55] "r"(c55), [c33] "r"(c33),
+		       [c0f] "r"(c0f), [c01] "r"(c01)
+		     : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "memory");
+	return acc;
+}
+
+/*
+ * Keccak (SHA-3) theta and chi on one plane of five 64-bit lanes, s0..s4, kept in
+ * registers and seeded from acc and k before the loop. Each iteration adds k to s0 so
+ * carries mix bit positions; without that, either step alone soon repeats. The lanes
+ * are folded into the return value after the loop.
+ */
+
+/* Theta: D[x] = s[x-1] ^ rotl(s[x+1], 1), then s[x] ^= D[x]. On one plane each lane
+ * is its own column parity. rotl by 1 is rori by 63. 18 instructions. */
+static uint64_t
+kern_theta_ext(uint64_t acc, uint64_t k, uint64_t n)
+{
+	uint64_t s0 = acc;
+	uint64_t s1 = s0 * k + 1;
+	uint64_t s2 = s1 * k + 1;
+	uint64_t s3 = s2 * k + 1;
+	uint64_t s4 = s3 * k + 1;
+
+	asm volatile(".option push\n.option norvc\n" ZBB
+		     "1:\n"
+		     "rori  t0, %[s1], 63\n"		/* D0 = s4 ^ rotl(s1, 1)       */
+		     "xor   t0, t0, %[s4]\n"
+		     "rori  t1, %[s2], 63\n"		/* D1 = s0 ^ rotl(s2, 1)       */
+		     "xor   t1, t1, %[s0]\n"
+		     "rori  t2, %[s3], 63\n"		/* D2 = s1 ^ rotl(s3, 1)       */
+		     "xor   t2, t2, %[s1]\n"
+		     "rori  t3, %[s4], 63\n"		/* D3 = s2 ^ rotl(s4, 1)       */
+		     "xor   t3, t3, %[s2]\n"
+		     "rori  t4, %[s0], 63\n"		/* D4 = s3 ^ rotl(s0, 1)       */
+		     "xor   t4, t4, %[s3]\n"
+		     "xor   %[s0], %[s0], t0\n"		/* apply D to each lane        */
+		     "xor   %[s1], %[s1], t1\n"
+		     "xor   %[s2], %[s2], t2\n"
+		     "xor   %[s3], %[s3], t3\n"
+		     "xor   %[s4], %[s4], t4\n"
+		     "add   %[s0], %[s0], %[k]\n"
+		     "addi  %[n], %[n], -1\n"
+		     "bnez  %[n], 1b\n"
+		     ".option pop\n"
+		     : [s0] "+r"(s0), [s1] "+r"(s1), [s2] "+r"(s2), [s3] "+r"(s3),
+		       [s4] "+r"(s4), [n] "+r"(n)
+		     : [k] "r"(k)
+		     : "t0", "t1", "t2", "t3", "t4", "memory");
+	return s0 ^ s1 ^ s2 ^ s3 ^ s4;
+}
+
+/* rotl by 1 is slli + srli + or. 28 instructions. */
+static uint64_t
+kern_theta_base(uint64_t acc, uint64_t k, uint64_t n)
+{
+	uint64_t s0 = acc;
+	uint64_t s1 = s0 * k + 1;
+	uint64_t s2 = s1 * k + 1;
+	uint64_t s3 = s2 * k + 1;
+	uint64_t s4 = s3 * k + 1;
+
+	asm volatile(".option push\n.option norvc\n"
+		     "1:\n"
+		     "slli  t0, %[s1], 1\n"		/* rotl(s1, 1)                 */
+		     "srli  t5, %[s1], 63\n"
+		     "or    t0, t0, t5\n"
+		     "xor   t0, t0, %[s4]\n"		/* D0                          */
+		     "slli  t1, %[s2], 1\n"
+		     "srli  t5, %[s2], 63\n"
+		     "or    t1, t1, t5\n"
+		     "xor   t1, t1, %[s0]\n"		/* D1                          */
+		     "slli  t2, %[s3], 1\n"
+		     "srli  t5, %[s3], 63\n"
+		     "or    t2, t2, t5\n"
+		     "xor   t2, t2, %[s1]\n"		/* D2                          */
+		     "slli  t3, %[s4], 1\n"
+		     "srli  t5, %[s4], 63\n"
+		     "or    t3, t3, t5\n"
+		     "xor   t3, t3, %[s2]\n"		/* D3                          */
+		     "slli  t4, %[s0], 1\n"
+		     "srli  t5, %[s0], 63\n"
+		     "or    t4, t4, t5\n"
+		     "xor   t4, t4, %[s3]\n"		/* D4                          */
+		     "xor   %[s0], %[s0], t0\n"
+		     "xor   %[s1], %[s1], t1\n"
+		     "xor   %[s2], %[s2], t2\n"
+		     "xor   %[s3], %[s3], t3\n"
+		     "xor   %[s4], %[s4], t4\n"
+		     "add   %[s0], %[s0], %[k]\n"
+		     "addi  %[n], %[n], -1\n"
+		     "bnez  %[n], 1b\n"
+		     ".option pop\n"
+		     : [s0] "+r"(s0), [s1] "+r"(s1), [s2] "+r"(s2), [s3] "+r"(s3),
+		       [s4] "+r"(s4), [n] "+r"(n)
+		     : [k] "r"(k)
+		     : "t0", "t1", "t2", "t3", "t4", "t5", "memory");
+	return s0 ^ s1 ^ s2 ^ s3 ^ s4;
+}
+
+/* Chi: s[x] ^= ~s[x+1] & s[x+2], using the lanes from before the update. andn rd, rs1,
+ * rs2 is rs1 & ~rs2, so s[x+2] goes first. 13 instructions. */
+static uint64_t
+kern_chi_ext(uint64_t acc, uint64_t k, uint64_t n)
+{
+	uint64_t s0 = acc;
+	uint64_t s1 = s0 * k + 1;
+	uint64_t s2 = s1 * k + 1;
+	uint64_t s3 = s2 * k + 1;
+	uint64_t s4 = s3 * k + 1;
+
+	asm volatile(".option push\n.option norvc\n" ZBB
+		     "1:\n"
+		     "andn  t0, %[s2], %[s1]\n"		/* ~s1 & s2                    */
+		     "andn  t1, %[s3], %[s2]\n"		/* ~s2 & s3                    */
+		     "andn  t2, %[s4], %[s3]\n"		/* ~s3 & s4                    */
+		     "andn  t3, %[s0], %[s4]\n"		/* ~s4 & s0                    */
+		     "andn  t4, %[s1], %[s0]\n"		/* ~s0 & s1                    */
+		     "xor   %[s0], %[s0], t0\n"
+		     "xor   %[s1], %[s1], t1\n"
+		     "xor   %[s2], %[s2], t2\n"
+		     "xor   %[s3], %[s3], t3\n"
+		     "xor   %[s4], %[s4], t4\n"
+		     "add   %[s0], %[s0], %[k]\n"
+		     "addi  %[n], %[n], -1\n"
+		     "bnez  %[n], 1b\n"
+		     ".option pop\n"
+		     : [s0] "+r"(s0), [s1] "+r"(s1), [s2] "+r"(s2), [s3] "+r"(s3),
+		       [s4] "+r"(s4), [n] "+r"(n)
+		     : [k] "r"(k)
+		     : "t0", "t1", "t2", "t3", "t4", "memory");
+	return s0 ^ s1 ^ s2 ^ s3 ^ s4;
+}
+
+/* Each andn is not + and. 18 instructions. */
+static uint64_t
+kern_chi_base(uint64_t acc, uint64_t k, uint64_t n)
+{
+	uint64_t s0 = acc;
+	uint64_t s1 = s0 * k + 1;
+	uint64_t s2 = s1 * k + 1;
+	uint64_t s3 = s2 * k + 1;
+	uint64_t s4 = s3 * k + 1;
+
+	asm volatile(".option push\n.option norvc\n"
+		     "1:\n"
+		     "not   t5, %[s1]\n"
+		     "and   t0, %[s2], t5\n"
+		     "not   t5, %[s2]\n"
+		     "and   t1, %[s3], t5\n"
+		     "not   t5, %[s3]\n"
+		     "and   t2, %[s4], t5\n"
+		     "not   t5, %[s4]\n"
+		     "and   t3, %[s0], t5\n"
+		     "not   t5, %[s0]\n"
+		     "and   t4, %[s1], t5\n"
+		     "xor   %[s0], %[s0], t0\n"
+		     "xor   %[s1], %[s1], t1\n"
+		     "xor   %[s2], %[s2], t2\n"
+		     "xor   %[s3], %[s3], t3\n"
+		     "xor   %[s4], %[s4], t4\n"
+		     "add   %[s0], %[s0], %[k]\n"
+		     "addi  %[n], %[n], -1\n"
+		     "bnez  %[n], 1b\n"
+		     ".option pop\n"
+		     : [s0] "+r"(s0), [s1] "+r"(s1), [s2] "+r"(s2), [s3] "+r"(s3),
+		       [s4] "+r"(s4), [n] "+r"(n)
+		     : [k] "r"(k)
+		     : "t0", "t1", "t2", "t3", "t4", "t5", "memory");
+	return s0 ^ s1 ^ s2 ^ s3 ^ s4;
+}
+
+/* Internet checksum (RFC 1071) of acc's four 16-bit words: add them, fold the carries
+ * back in twice, and complement. 21 instructions. */
+static uint64_t
+kern_csum_ext(uint64_t acc, uint64_t k, uint64_t n)
+{
+	asm volatile(".option push\n.option norvc\n" ZBB
+		     "1:\n"
+		     "zext.h t0, %[acc]\n"		/* word 0                      */
+		     "srli   t1, %[acc], 16\n"
+		     "zext.h t1, t1\n"			/* word 1                      */
+		     "srli   t2, %[acc], 32\n"
+		     "zext.h t2, t2\n"			/* word 2                      */
+		     "srli   t3, %[acc], 48\n"		/* word 3                      */
+		     "add    t0, t0, t1\n"		/* sum                         */
+		     "add    t0, t0, t2\n"
+		     "add    t0, t0, t3\n"
+		     "srli   t1, t0, 16\n"		/* fold the carries in         */
+		     "zext.h t0, t0\n"
+		     "add    t0, t0, t1\n"
+		     "srli   t1, t0, 16\n"		/* ...and any new carry        */
+		     "zext.h t0, t0\n"
+		     "add    t0, t0, t1\n"
+		     "not    t0, t0\n"			/* checksum = ~sum             */
+		     "zext.h t0, t0\n"
+		     "add    %[acc], %[acc], t0\n"
+		     "mul    %[acc], %[acc], %[k]\n"	/* scramble for the next round */
+		     "addi   %[n], %[n], -1\n"
+		     "bnez   %[n], 1b\n"
+		     ".option pop\n"
+		     : [acc] "+r"(acc), [n] "+r"(n)
+		     : [k] "r"(k)
 		     : "t0", "t1", "t2", "t3", "memory");
 	return acc;
 }
 
+/* zext.h is slli + srli. A word above bit 0 takes two shifts either way. 25 instructions. */
+static uint64_t
+kern_csum_base(uint64_t acc, uint64_t k, uint64_t n)
+{
+	asm volatile(".option push\n.option norvc\n"
+		     "1:\n"
+		     "slli  t0, %[acc], 48\n"		/* word 0                      */
+		     "srli  t0, t0, 48\n"
+		     "slli  t1, %[acc], 32\n"		/* word 1                      */
+		     "srli  t1, t1, 48\n"
+		     "slli  t2, %[acc], 16\n"		/* word 2                      */
+		     "srli  t2, t2, 48\n"
+		     "srli  t3, %[acc], 48\n"		/* word 3                      */
+		     "add   t0, t0, t1\n"
+		     "add   t0, t0, t2\n"
+		     "add   t0, t0, t3\n"
+		     "srli  t1, t0, 16\n"
+		     "slli  t0, t0, 48\n"
+		     "srli  t0, t0, 48\n"
+		     "add   t0, t0, t1\n"
+		     "srli  t1, t0, 16\n"
+		     "slli  t0, t0, 48\n"
+		     "srli  t0, t0, 48\n"
+		     "add   t0, t0, t1\n"
+		     "not   t0, t0\n"
+		     "slli  t0, t0, 48\n"
+		     "srli  t0, t0, 48\n"
+		     "add   %[acc], %[acc], t0\n"
+		     "mul   %[acc], %[acc], %[k]\n"
+		     "addi  %[n], %[n], -1\n"
+		     "bnez  %[n], 1b\n"
+		     ".option pop\n"
+		     : [acc] "+r"(acc), [n] "+r"(n)
+		     : [k] "r"(k)
+		     : "t0", "t1", "t2", "t3", "memory");
+	return acc;
+}
+
+/* int8 dot product of four byte pairs, x from acc and y from the high half of acc * k, then requantized.
+ * 29 instructions. */
+static uint64_t
+kern_dot8_ext(uint64_t acc, uint64_t k, uint64_t n)
+{
+	uint64_t smin = (uint64_t)(int64_t)-128;
+	uint64_t smax = 127ULL;
+
+	asm volatile(".option push\n.option norvc\n" ZBB
+		     "1:\n"
+		     "mulhu  t3, %[acc], %[k]\n"	/* y vector                    */
+		     "sext.b t0, %[acc]\n"			/* x0 * y0                     */
+		     "sext.b t1, t3\n"
+		     "mul    t2, t0, t1\n"
+		     "srli   t0, %[acc], 8\n"		/* x1 * y1                     */
+		     "sext.b t0, t0\n"
+		     "srli   t1, t3, 8\n"
+		     "sext.b t1, t1\n"
+		     "mul    t0, t0, t1\n"
+		     "add    t2, t2, t0\n"
+		     "srli   t0, %[acc], 16\n"		/* x2 * y2                     */
+		     "sext.b t0, t0\n"
+		     "srli   t1, t3, 16\n"
+		     "sext.b t1, t1\n"
+		     "mul    t0, t0, t1\n"
+		     "add    t2, t2, t0\n"
+		     "srli   t0, %[acc], 24\n"		/* x3 * y3                     */
+		     "sext.b t0, t0\n"
+		     "srli   t1, t3, 24\n"
+		     "sext.b t1, t1\n"
+		     "mul    t0, t0, t1\n"
+		     "add    t2, t2, t0\n"
+		     "srai   t2, t2, 6\n"			/* scale down 				   */
+		     "max    t2, t2, %[smin]\n"		/* saturate to int8    		   */
+		     "min    t2, t2, %[smax]\n"
+		     "add    %[acc], %[acc], t2\n"
+		     "mul    %[acc], %[acc], %[k]\n"	/* scramble for the next round */
+		     "addi   %[n], %[n], -1\n"
+		     "bnez   %[n], 1b\n"
+		     ".option pop\n"
+		     : [acc] "+r"(acc), [n] "+r"(n)
+		     : [k] "r"(k), [smin] "r"(smin), [smax] "r"(smax)
+		     : "t0", "t1", "t2", "t3", "memory");
+	return acc;
+}
+
+/* Each byte is slli to put its top bit at 63, then srai 56, and each clamp is a branch
+ * and a move. 31 instructions plus one for a clamp that moves. */
+static uint64_t
+kern_dot8_base(uint64_t acc, uint64_t k, uint64_t n)
+{
+	uint64_t smin = (uint64_t)(int64_t)-128;
+	uint64_t smax = 127ULL;
+
+	asm volatile(".option push\n.option norvc\n"
+		     "1:\n"
+		     "mulhu t3, %[acc], %[k]\n"
+		     "slli  t0, %[acc], 56\n"		/* x0 * y0                     */
+		     "srai  t0, t0, 56\n"
+		     "slli  t1, t3, 56\n"
+		     "srai  t1, t1, 56\n"
+		     "mul   t2, t0, t1\n"
+		     "slli  t0, %[acc], 48\n"		/* x1 * y1                     */
+		     "srai  t0, t0, 56\n"
+		     "slli  t1, t3, 48\n"
+		     "srai  t1, t1, 56\n"
+		     "mul   t0, t0, t1\n"
+		     "add   t2, t2, t0\n"
+		     "slli  t0, %[acc], 40\n"		/* x2 * y2                     */
+		     "srai  t0, t0, 56\n"
+		     "slli  t1, t3, 40\n"
+		     "srai  t1, t1, 56\n"
+		     "mul   t0, t0, t1\n"
+		     "add   t2, t2, t0\n"
+		     "slli  t0, %[acc], 32\n"		/* x3 * y3                     */
+		     "srai  t0, t0, 56\n"
+		     "slli  t1, t3, 32\n"
+		     "srai  t1, t1, 56\n"
+		     "mul   t0, t0, t1\n"
+		     "add   t2, t2, t0\n"
+		     "srai  t2, t2, 6\n"
+		     "bge   t2, %[smin], 2f\n"		/* max: keep t2 if it is >=    */
+		     "mv    t2, %[smin]\n"
+		     "2:\n"
+		     "blt   t2, %[smax], 3f\n"		/* min: keep t2 if it is <     */
+		     "mv    t2, %[smax]\n"
+		     "3:\n"
+		     "add   %[acc], %[acc], t2\n"
+		     "mul   %[acc], %[acc], %[k]\n"
+		     "addi  %[n], %[n], -1\n"
+		     "bnez  %[n], 1b\n"
+		     ".option pop\n"
+		     : [acc] "+r"(acc), [n] "+r"(n)
+		     : [k] "r"(k), [smin] "r"(smin), [smax] "r"(smax)
+		     : "t0", "t1", "t2", "t3", "memory");
+	return acc;
+}
+
+/* Q15 dot product of four 16-bit pairs, x from acc and y from acc ^ k: the products
+ * sum in Q30 and the total is shifted back to Q15. The top pair needs only srai.
+ * 25 instructions. */
+static uint64_t
+kern_q15_ext(uint64_t acc, uint64_t k, uint64_t n)
+{
+	asm volatile(".option push\n.option norvc\n" ZBB
+		     "1:\n"
+		     "xor    t3, %[acc], %[k]\n"	/* y vector                    */
+		     "sext.h t0, %[acc]\n"		/* x0 * y0                     */
+		     "sext.h t1, t3\n"
+		     "mul    t2, t0, t1\n"
+		     "srli   t0, %[acc], 16\n"		/* x1 * y1                     */
+		     "srli   t1, t3, 16\n"
+		     "sext.h t0, t0\n"
+		     "sext.h t1, t1\n"
+		     "mul    t0, t0, t1\n"
+		     "add    t2, t2, t0\n"
+		     "srli   t0, %[acc], 32\n"		/* x2 * y2                     */
+		     "srli   t1, t3, 32\n"
+		     "sext.h t0, t0\n"
+		     "sext.h t1, t1\n"
+		     "mul    t0, t0, t1\n"
+		     "add    t2, t2, t0\n"
+		     "srai   t0, %[acc], 48\n"		/* x3 * y3                     */
+		     "srai   t1, t3, 48\n"
+		     "mul    t0, t0, t1\n"
+		     "add    t2, t2, t0\n"
+		     "srai   t2, t2, 15\n"		/* Q30 -> Q15                  */
+		     "add    %[acc], %[acc], t2\n"
+		     "mul    %[acc], %[acc], %[k]\n"	/* scramble for the next round */
+		     "addi   %[n], %[n], -1\n"
+		     "bnez   %[n], 1b\n"
+		     ".option pop\n"
+		     : [acc] "+r"(acc), [n] "+r"(n)
+		     : [k] "r"(k)
+		     : "t0", "t1", "t2", "t3", "memory");
+	return acc;
+}
+
+/* Each halfword is slli to put its top bit at 63, then srai 48. 27 instructions. */
+static uint64_t
+kern_q15_base(uint64_t acc, uint64_t k, uint64_t n)
+{
+	asm volatile(".option push\n.option norvc\n"
+		     "1:\n"
+		     "xor   t3, %[acc], %[k]\n"
+		     "slli  t0, %[acc], 48\n"		/* x0 * y0                     */
+		     "srai  t0, t0, 48\n"
+		     "slli  t1, t3, 48\n"
+		     "srai  t1, t1, 48\n"
+		     "mul   t2, t0, t1\n"
+		     "slli  t0, %[acc], 32\n"		/* x1 * y1                     */
+		     "srai  t0, t0, 48\n"
+		     "slli  t1, t3, 32\n"
+		     "srai  t1, t1, 48\n"
+		     "mul   t0, t0, t1\n"
+		     "add   t2, t2, t0\n"
+		     "slli  t0, %[acc], 16\n"		/* x2 * y2                     */
+		     "srai  t0, t0, 48\n"
+		     "slli  t1, t3, 16\n"
+		     "srai  t1, t1, 48\n"
+		     "mul   t0, t0, t1\n"
+		     "add   t2, t2, t0\n"
+		     "srai  t0, %[acc], 48\n"		/* x3 * y3                     */
+		     "srai  t1, t3, 48\n"
+		     "mul   t0, t0, t1\n"
+		     "add   t2, t2, t0\n"
+		     "srai  t2, t2, 15\n"
+		     "add   %[acc], %[acc], t2\n"
+		     "mul   %[acc], %[acc], %[k]\n"
+		     "addi  %[n], %[n], -1\n"
+		     "bnez  %[n], 1b\n"
+		     ".option pop\n"
+		     : [acc] "+r"(acc), [n] "+r"(n)
+		     : [k] "r"(k)
+		     : "t0", "t1", "t2", "t3", "memory");
+	return acc;
+}
 
 static int
 zbb(unsigned flags)
@@ -690,9 +1112,7 @@ zbb(unsigned flags)
 
 		INF("Fuzzing %s (differential vs base-ISA), press 'q' to stop...\n", name);
 
-		/* clz/ctz and their w forms have defined results at zero that rand64()
-		 * will not reach in any realistic number of rounds, so check it once
-		 * rather than never. */
+		/* rand64() almost never returns zero, so check the zero results once. */
 		for (size_t i = 0; i < ARRAY_SIZE(zbb_units); i++)
 			if (!zbb_units[i].fn(0, 0) && ++mism <= 8)
 				INF("  MISMATCH on zero: %s\n", zbb_units[i].name);
@@ -722,12 +1142,22 @@ zbb(unsigned flags)
 		   0x9E3779B97F4A7C15ULL, flags & PROBE_COMPACT);
 	bench_pair("SHA Sigma0 (rori+roriw)", kern_sha_ext, kern_sha_base,
 		   0, flags & PROBE_COMPACT);
-	bench_pair("data-dependent rotation (rol/ror)", kern_rc5_ext, kern_rc5_base,
+	bench_pair("Data-dependent rotation (rol/ror)", kern_rc5_ext, kern_rc5_base,
 		   0x9E3779B9ULL, flags & PROBE_COMPACT);
-	bench_pair("byte scan (orc.b+ctz)", kern_bscan_ext, kern_bscan_base,
+	bench_pair("Byte scan (orc.b+ctz)", kern_bscan_ext, kern_bscan_base,
 		   0, flags & PROBE_COMPACT);
-	bench_pair("packed decode+clamp (sext/min/max)", kern_pack_ext, kern_pack_base,
-		   2047, flags & PROBE_COMPACT);
+	bench_pair("Normalise (clz/clzw/ctzw)", kern_norm_ext, kern_norm_base,
+		   0x9E3779B97F4A7C15ULL, flags & PROBE_COMPACT);	/* k must be odd */
+	bench_pair("Keccak theta (rori)", kern_theta_ext, kern_theta_base,
+		   0x9E3779B97F4A7C15ULL, flags & PROBE_COMPACT);
+	bench_pair("Keccak chi (andn)", kern_chi_ext, kern_chi_base,
+		   0x9E3779B97F4A7C15ULL, flags & PROBE_COMPACT);
+	bench_pair("Internet checksum (zext.h)", kern_csum_ext, kern_csum_base,
+		   0x9E3779B97F4A7C15ULL, flags & PROBE_COMPACT);	/* k must be odd */
+	bench_pair("Dot product (sext.b+max/min)", kern_dot8_ext, kern_dot8_base,
+		   0x9E3779B97F4A7C15ULL, flags & PROBE_COMPACT);	/* k must be odd */
+	bench_pair("Q15 dot product (sext.h)", kern_q15_ext, kern_q15_base,
+		   0x9E3779B97F4A7C15ULL, flags & PROBE_COMPACT);	/* k must be odd */
 	return 0;
 }
 REGISTER_HART_UNPRIV("Zbb (basic bit-manipulation)", zbb);
